@@ -21,6 +21,7 @@ from historical_bloodlines.infrastructure.graph.labels import (
     normalize_display_text,
 )
 from historical_bloodlines.infrastructure.graph.layout import LayoutConfig
+from historical_bloodlines.infrastructure.graph.numbered_marriages import NumberedMarriages
 from historical_bloodlines.infrastructure.graph.orthogonal_layout import (
     OrthogonalGenealogyLayout,
 )
@@ -235,8 +236,32 @@ class _ReadableOrthogonalGenealogyLayout(OrthogonalGenealogyLayout):
     """Use readable marriage centres and planar two-person orientation."""
 
     def _build_partner_components(self, genealogy):
-        self._marriage_pairs = self._partnership_pairs(genealogy)
-        return super()._build_partner_components(genealogy)
+        pairs = self._partnership_pairs(genealogy)
+        self.numbered_marriages = NumberedMarriages(
+            genealogy, pairs, self._labels.font_size * 0.8,
+        )
+        self.drawn_marriages = pairs - self.numbered_marriages.numbers.keys()
+        components, by_person = super()._build_partner_components(genealogy)
+        for component in components.values():
+            self.numbered_marriages.pack_terminal_partners(
+                component, self._partner_gap(component.person_ids),
+            )
+        return components, by_person
+
+    def _person_box(self, person):
+        box = super()._person_box(person)
+        if person.id not in self.numbered_marriages.offsets:
+            return box
+        return replace(
+            box,
+            width=max(box.width, self.numbered_marriages.width(person.id)),
+            height=box.height + self._labels.line_height,
+        )
+
+    def _partner_gap(self, person_ids):
+        if person_ids[0] in self.numbered_marriages.offsets:
+            return max(12.0, self.PERSON_GAP / 2)
+        return super()._partner_gap(person_ids)
 
     def _order_partner_component(self, genealogy, person_ids):
         ordered = super()._order_partner_component(genealogy, person_ids)
@@ -320,12 +345,17 @@ class _ReadableOrthogonalGenealogyLayout(OrthogonalGenealogyLayout):
         if len(parent_ids) == 1:
             return component.person_offsets[parent_ids[0]]
 
+        pair = frozenset(parent_ids)
+        if pair in self.numbered_marriages.numbers:
+            person_id, offset = self.numbered_marriages.source(pair)
+            return component.person_offsets[person_id] + offset
+
         centers = _component_marriage_centers(
             {person_id: (component.person_offsets[person_id], box.width)
              for person_id, box in component.person_boxes.items()},
-            self._marriage_pairs,
+            self.drawn_marriages,
         )
-        return centers[frozenset(parent_ids)]
+        return centers[pair]
 
 
 class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
@@ -433,6 +463,11 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
         components, component_by_person = self._layout._build_partner_components(
             genealogy
         )
+        numbered_marriages = self._layout.numbered_marriages
+        partnership_pairs = sorted(
+            self._layout.drawn_marriages,
+            key=lambda pair: tuple(sorted(str(person_id) for person_id in pair)),
+        )
         families = self._layout._build_families(
             genealogy,
             component_by_person,
@@ -455,7 +490,7 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             indices = {person_id: index for index, person_id in enumerate(component.person_ids)}
             count = sum(
                 abs(indices[tuple(pair)[0]] - indices[tuple(pair)[1]]) > 1
-                for pair in self._layout._partnership_pairs(genealogy)
+                for pair in partnership_pairs
                 if pair.issubset(indices)
             )
             level = levels[component.id]
@@ -474,10 +509,6 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             tuple[float, float, float],
         ] = {}
         marriage_segments: list[Segment] = []
-        partnership_pairs = sorted(
-            self._layout._partnership_pairs(genealogy),
-            key=lambda pair: tuple(sorted(str(person_id) for person_id in pair)),
-        )
         marriage_centers = {}
         for component in components.values():
             marriage_centers.update(_component_marriage_centers(
@@ -522,6 +553,12 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             line_gap=self.MARRIAGE_LINE_GAP,
         )
         marriage_segments.extend(partnership_segments)
+        for pair in numbered_marriages.numbers:
+            person_id, offset = numbered_marriages.source(pair)
+            position = person_positions[person_id]
+            x = position.center_x + offset
+            marriage_connectors[pair] = (x, x, position.bottom + OrthogonalConnectorRouter.END_GAP)
+
         router = OrthogonalConnectorRouter(
             person_positions,
             families,
@@ -566,6 +603,11 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
         shift_x = (page_width - (max_x - min_x)) / 2 - min_x
 
         footnote_lines = self._footnote_lines(genealogy, page_width)
+        if numbered_marriages.numbers:
+            footnote_lines = (
+                "Одинаковые номера со знаком «=» обозначают один брак.",
+                *footnote_lines,
+            )
         footnote_center_y: float | None = None
         if footnote_lines:
             footnote_height = max(
@@ -729,14 +771,26 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
 
         for person in genealogy.persons.values():
             position = person_positions[person.id]
+            marks = numbered_marriages.offsets.get(person.id, {})
+            text_height = position.height - (self.LINE_HEIGHT if marks else 0)
             graph.node(
                 self._person_node_id(person.id),
                 label=self._labels.html_label(person),
                 pos=(
                     f"{position.center_x:.6f},"
-                    f"{graph_y(position.top_y + position.height / 2):.6f}!"
+                    f"{graph_y(position.top_y + text_height / 2):.6f}!"
                 ),
             )
+            for number, offset in marks.items():
+                graph.node(
+                    f"marriage_{person.id.hex}_{number}",
+                    label=f"={number}",
+                    fontsize=f"{self.FONT_SIZE * 0.8:g}",
+                    pos=(
+                        f"{position.center_x + offset:.6f},"
+                        f"{graph_y(position.bottom - self.LINE_HEIGHT / 2):.6f}!"
+                    ),
+                )
 
         if footnote_center_y is not None:
             footnote_rows = "".join(
