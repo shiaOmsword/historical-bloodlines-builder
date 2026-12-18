@@ -210,6 +210,7 @@ class OrthogonalConnectorRouter:
         marriage_connectors,
         reserved_corridors=(),
         partnership_segments=(),
+        annotation_boxes: tuple[Rect, ...] = (),
     ) -> None:
         self.positions: dict[object, PersonPosition] = positions
         self.families = families
@@ -224,7 +225,7 @@ class OrthogonalConnectorRouter:
                 position.bottom + self.LABEL_CLEARANCE,
             )
             for position in positions.values()
-        )
+        ) + annotation_boxes
         self.row_bottom: dict[float, float] = {}
         for position in positions.values():
             self.row_bottom[position.top_y] = max(

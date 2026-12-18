@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -17,13 +16,13 @@ ROWS = [
     ("Елизавета Йоркская", "Артур; Генрих VIII; Маргарита Тюдор; Мария Тюдор", "Генрих VII"),
     ("Артур", None, "Екатерина Арагонская"),
     ("Генрих VIII", "Мария I; Елизавета I; Эдуард VI",
-     "Екатерина Арагонская; Анна Болейн; Джейн Сеймур; Анна Клевская; Екатерина Говард; Екатерина Парр"),
+     "Екатерина Арагонская; Анна Болейн; Джейн Сеймур; 6) Екатерина Парр; 4) Анна Клевская; 5) Екатерина Говард"),
     ("Екатерина Арагонская", "Мария I", "Артур; Генрих VIII"),
     ("Анна Болейн", "Елизавета I", "Генрих VIII"),
     ("Джейн Сеймур", "Эдуард VI", "Генрих VIII"),
-    ("Анна Клевская", None, "Генрих VIII"),
-    ("Екатерина Говард", None, "Генрих VIII"),
     ("Екатерина Парр", None, "Генрих VIII"),
+    ("Екатерина Говард", None, "Генрих VIII"),
+    ("Анна Клевская", None, "Генрих VIII"),
     ("Маргарита Тюдор", None, None),
     ("Мария Тюдор", None, None),
     ("Мария I", None, None),
@@ -58,19 +57,32 @@ def test_six_marriages_and_remarriage_keep_children_on_their_own_branch(tmp_path
     for name in ("Генрих VIII", "Екатерина Арагонская"):
         assert node_titles.count(f"person_{by_name[name].hex}") == 1
     labels = [node.text for node in root.iter(f"{svg}text")]
-    assert Counter(label for label in labels if label and label.startswith("=")) == {
-        f"={number}": 2 for number in range(1, 8)
-    }
+    assert labels.count("браки") == 1
+    for number in range(1, 7):
+        assert sum(label.startswith(f"({number}) ") for label in labels if label) == 1
+    assert len(geometry["remarriage_segments"]) == 2
+    assert any("stroke-dasharray" in node.attrib for node in root.iter(f"{svg}path"))
 
     positions = geometry["positions"]
     henry = by_name["Генрих VIII"]
+    wives = [by_name[name] for name in (
+        "Екатерина Арагонская", "Анна Болейн", "Джейн Сеймур",
+        "Анна Клевская", "Екатерина Говард", "Екатерина Парр",
+    )]
     assert all(
-        frozenset((henry, by_name[wife])) in geometry["marriage_connectors"]
-        for wife in ("Екатерина Арагонская", "Анна Болейн", "Джейн Сеймур",
-                     "Анна Клевская", "Екатерина Говард", "Екатерина Парр")
+        frozenset((henry, wife)) in geometry["marriage_connectors"] for wife in wives
     )
-    assert frozenset((by_name["Артур"], by_name["Екатерина Арагонская"])) in geometry["marriage_connectors"]
-    assert positions[by_name["Екатерина Парр"]].top_y > positions[by_name["Анна Клевская"]].top_y
+    assert positions[henry].top_y == positions[by_name["Артур"]].top_y
+    assert {positions[wife].top_y for wife in wives} == {positions[wives[0]].top_y}
+    assert positions[wives[0]].top_y > positions[henry].bottom
+    assert sorted(wives, key=lambda wife: positions[wife].center_x) == wives
+
+    arthur = positions[by_name["Артур"]]
+    catherine = positions[wives[0]]
+    stem, crossbar = geometry["remarriage_segments"]
+    assert stem.x1 == stem.x2 == pytest.approx(arthur.center_x)
+    assert stem.start[1] > arthur.bottom
+    assert crossbar.end[0] == pytest.approx(catherine.left - 5)
 
     for child, mother in (
         ("Мария I", "Екатерина Арагонская"),
@@ -82,7 +94,7 @@ def test_six_marriages_and_remarriage_keep_children_on_their_own_branch(tmp_path
         assert frozenset(route.family.parent_ids) == pair
         left, right, y = geometry["marriage_connectors"][pair]
         assert left == right
-        assert positions[by_name[mother]].left < left < positions[by_name[mother]].right
+        assert left == pytest.approx(positions[by_name[mother]].center_x)
         assert route.source[1] == pytest.approx(y)
         assert route.targets[0][1] > route.source[1]
 

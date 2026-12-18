@@ -152,7 +152,7 @@ class GenealogyRowParser:
                     PersonReferenceDTO(
                         name=base_name,
                         order=order,
-                        raw_value=raw,
+                        raw_value=raw_name,
                         qualifier=qualifier,
                     )
                 )
