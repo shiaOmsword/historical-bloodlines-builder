@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID
 
 
@@ -24,6 +24,7 @@ class PartnerComponent:
     min_source_row: int
     generation_hint: int | None = None
     order_hint: int | None = None
+    person_y_offsets: dict[UUID, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

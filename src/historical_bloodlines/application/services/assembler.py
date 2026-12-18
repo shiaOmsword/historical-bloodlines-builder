@@ -171,9 +171,10 @@ class GenealogyAssembler:
         # to a spouse merely because that spouse is listed on the same row.
         # Co-parenthood is inferred only when both people independently declare
         # the same child. This avoids false family lines for second marriages.
+        partnership_orders: dict[frozenset[UUID], dict[UUID, int]] = defaultdict(dict)
         for row in parsed_rows:
             person = source_to_person[row.source_key]
-            for spouse_ref in row.spouses:
+            for position, spouse_ref in enumerate(row.spouses, 1):
                 spouse = self._resolver.resolve(
                     genealogy,
                     spouse_ref,
@@ -189,13 +190,19 @@ class GenealogyAssembler:
                         source_key=row.source_key,
                         relation="spouse",
                     )
-                genealogy.marriages.add(
-                    MarriageRelation.create(
-                        person.id,
-                        spouse.id,
-                        order_for_a=spouse_ref.order,
-                    )
+                if person.id == spouse.id:
+                    raise ValueError("A person cannot marry themselves")
+                pair = frozenset((person.id, spouse.id))
+                order = spouse_ref.order if spouse_ref.order is not None else position
+                partnership_orders[pair].setdefault(person.id, order)
+
+        for pair, orders in partnership_orders.items():
+            first, second = sorted(pair, key=str)
+            genealogy.marriages.add(
+                MarriageRelation.create(
+                    first, second, order_for_a=orders.get(first), order_for_b=orders.get(second),
                 )
+            )
 
         declarations_by_child: dict[UUID, set[UUID]] = defaultdict(set)
         for row in parsed_rows:

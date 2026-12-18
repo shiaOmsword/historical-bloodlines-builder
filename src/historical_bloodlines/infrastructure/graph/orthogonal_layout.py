@@ -206,7 +206,7 @@ class OrthogonalGenealogyLayout(FixedGenealogyLayout):
             people = component.person_ids
             if len(people) < 2:
                 continue
-            gaps = [self.PERSON_GAP] * (len(people) - 1)
+            gaps = [self._partner_gap(people)] * (len(people) - 1)
             for i, left_person in enumerate(people):
                 for j, right_person in enumerate(people[i + 1 :], i + 1):
                     for left_parent, left_source in incoming[left_person]:
@@ -835,7 +835,7 @@ class OrthogonalGenealogyLayout(FixedGenealogyLayout):
                 box = component.person_boxes[person_id]
                 positions[person_id] = PersonPosition(
                     component_centers[component_id] + component.person_offsets[person_id],
-                    tops[levels[component_id]],
+                    tops[levels[component_id]] + component.person_y_offsets.get(person_id, 0.0),
                     box.width,
                     box.height,
                 )

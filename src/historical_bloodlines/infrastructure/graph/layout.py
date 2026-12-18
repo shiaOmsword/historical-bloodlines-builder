@@ -108,9 +108,10 @@ class FixedGenealogyLayout:
                 person_id: self._person_box(genealogy.persons[person_id])
                 for person_id in ordered_ids
             }
+            person_gap = self._partner_gap(ordered_ids)
             total_width = sum(box.width for box in boxes.values())
             if len(ordered_ids) > 1:
-                total_width += self.PERSON_GAP * (len(ordered_ids) - 1)
+                total_width += person_gap * (len(ordered_ids) - 1)
 
             left = -total_width / 2
             offsets: dict[UUID, float] = {}
@@ -118,7 +119,7 @@ class FixedGenealogyLayout:
             for person_id in ordered_ids:
                 box = boxes[person_id]
                 offsets[person_id] = cursor + box.width / 2
-                cursor += box.width + self.PERSON_GAP
+                cursor += box.width + person_gap
 
             component = PartnerComponent(
                 id=component_id,
@@ -1095,6 +1096,9 @@ class FixedGenealogyLayout:
 
     def _person_box(self, person: Person) -> PersonBox:
         return self._labels.measure(person)
+
+    def _partner_gap(self, person_ids: tuple[UUID, ...]) -> float:
+        return self.PERSON_GAP
 
 
     @staticmethod

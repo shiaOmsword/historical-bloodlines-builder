@@ -12,6 +12,7 @@ from historical_bloodlines.config.render import RenderConfig
 from historical_bloodlines.domain import Genealogy, Person
 from historical_bloodlines.infrastructure.graph.connector_routing import (
     OrthogonalConnectorRouter,
+    Rect,
     RoutingConflict,
     Segment,
     intersection,
@@ -21,16 +22,22 @@ from historical_bloodlines.infrastructure.graph.labels import (
     normalize_display_text,
 )
 from historical_bloodlines.infrastructure.graph.layout import LayoutConfig
+from historical_bloodlines.infrastructure.graph.numbered_marriages import NumberedMarriages
 from historical_bloodlines.infrastructure.graph.orthogonal_layout import (
     OrthogonalGenealogyLayout,
 )
 from historical_bloodlines.infrastructure.graph.renderer import (
     GraphvizGenealogyRenderer as _BaseGraphvizGenealogyRenderer,
 )
+from historical_bloodlines.infrastructure.graph.spouse_rows import SpouseRows
 
 
 MARRIAGE_TEXT_CLEARANCE = 5.0
 MARRIAGE_SIGN_WIDTH = 12.0
+
+
+class _SpouseRowRoutingConflict(ValueError):
+    pass
 
 
 def _marriage_source_center(
@@ -234,9 +241,41 @@ class _ReadablePersonLabelFormatter(PersonLabelFormatter):
 class _ReadableOrthogonalGenealogyLayout(OrthogonalGenealogyLayout):
     """Use readable marriage centres and planar two-person orientation."""
 
-    def _build_partner_components(self, genealogy):
-        self._marriage_pairs = self._partnership_pairs(genealogy)
-        return super()._build_partner_components(genealogy)
+    def _build_partner_components(self, genealogy, *, spouse_rows=True):
+        pairs = self._partnership_pairs(genealogy)
+        self.spouse_rows = SpouseRows(genealogy, pairs if spouse_rows else set())
+        remaining_pairs = pairs - self.spouse_rows.pairs
+        self.numbered_marriages = NumberedMarriages(
+            genealogy, remaining_pairs, self._labels.font_size * 0.8,
+        )
+        self.drawn_marriages = remaining_pairs - self.numbered_marriages.numbers.keys()
+        components, by_person = super()._build_partner_components(genealogy)
+        for row in self.spouse_rows.groups.values():
+            component = components[by_person[row.principal]]
+            row.place(component, self._partner_gap(component.person_ids))
+        for component in components.values():
+            self.numbered_marriages.pack_terminal_partners(
+                component, self._partner_gap(component.person_ids),
+            )
+        return components, by_person
+
+    def _person_box(self, person):
+        box = super()._person_box(self.spouse_rows.label_person(person))
+        if person.id not in self.numbered_marriages.offsets:
+            return box
+        return replace(
+            box,
+            width=max(box.width, self.numbered_marriages.width(person.id)),
+            height=box.height + self._labels.line_height,
+        )
+
+    def _partner_gap(self, person_ids):
+        if (
+            person_ids[0] in self.numbered_marriages.offsets
+            or not self.spouse_rows.numbers.keys().isdisjoint(person_ids)
+        ):
+            return max(12.0, self.PERSON_GAP / 2)
+        return super()._partner_gap(person_ids)
 
     def _order_partner_component(self, genealogy, person_ids):
         ordered = super()._order_partner_component(genealogy, person_ids)
@@ -320,12 +359,19 @@ class _ReadableOrthogonalGenealogyLayout(OrthogonalGenealogyLayout):
         if len(parent_ids) == 1:
             return component.person_offsets[parent_ids[0]]
 
+        pair = frozenset(parent_ids)
+        if pair in self.spouse_rows.sources:
+            return component.person_offsets[self.spouse_rows.sources[pair]]
+        if pair in self.numbered_marriages.numbers:
+            person_id, offset = self.numbered_marriages.source(pair)
+            return component.person_offsets[person_id] + offset
+
         centers = _component_marriage_centers(
             {person_id: (component.person_offsets[person_id], box.width)
              for person_id, box in component.person_boxes.items()},
-            self._marriage_pairs,
+            self.drawn_marriages,
         )
-        return centers[frozenset(parent_ids)]
+        return centers[pair]
 
 
 class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
@@ -418,11 +464,20 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
         return center_x - sign_width / 2, center_x + sign_width / 2
 
     def render(
+        self, genealogy: Genealogy, output_path: Path, *, title: str,
+    ) -> Path:
+        try:
+            return self._render(genealogy, output_path, title=title, spouse_rows=True)
+        except _SpouseRowRoutingConflict:
+            return self._render(genealogy, output_path, title=title, spouse_rows=False)
+
+    def _render(
         self,
         genealogy: Genealogy,
         output_path: Path,
         *,
         title: str,
+        spouse_rows: bool,
     ) -> Path:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -431,7 +486,13 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             raise ValueError("Output format must be pdf, svg, png or eps")
 
         components, component_by_person = self._layout._build_partner_components(
-            genealogy
+            genealogy, spouse_rows=spouse_rows,
+        )
+        numbered_marriages = self._layout.numbered_marriages
+        spouse_row_layout = self._layout.spouse_rows
+        partnership_pairs = sorted(
+            self._layout.drawn_marriages,
+            key=lambda pair: tuple(sorted(str(person_id) for person_id in pair)),
         )
         families = self._layout._build_families(
             genealogy,
@@ -455,7 +516,7 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             indices = {person_id: index for index, person_id in enumerate(component.person_ids)}
             count = sum(
                 abs(indices[tuple(pair)[0]] - indices[tuple(pair)[1]]) > 1
-                for pair in self._layout._partnership_pairs(genealogy)
+                for pair in partnership_pairs
                 if pair.issubset(indices)
             )
             level = levels[component.id]
@@ -474,10 +535,6 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             tuple[float, float, float],
         ] = {}
         marriage_segments: list[Segment] = []
-        partnership_pairs = sorted(
-            self._layout._partnership_pairs(genealogy),
-            key=lambda pair: tuple(sorted(str(person_id) for person_id in pair)),
-        )
         marriage_centers = {}
         for component in components.values():
             marriage_centers.update(_component_marriage_centers(
@@ -522,15 +579,53 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             line_gap=self.MARRIAGE_LINE_GAP,
         )
         marriage_segments.extend(partnership_segments)
+        marriage_caption_size = self.FONT_SIZE * 0.8
+        marriage_captions = {}
+        dashed_segments = []
+        for row in spouse_row_layout.groups.values():
+            principal = person_positions[row.principal]
+            spouse_top = person_positions[row.spouses[0]].top_y
+            marriage_captions[f"marriages_{row.principal.hex}"] = (
+                "браки", principal.center_x, spouse_top - row.HEADER_HEIGHT / 2,
+            )
+            bridge = row.remarriage_segments(
+                person_positions, self.TEXT_PADDING_Y + self.LINE_HEIGHT / 2,
+            )
+            if bridge:
+                dashed_segments.extend(bridge)
+                crossbar = bridge[-1]
+                marriage_captions[f"remarriage_{row.principal.hex}"] = (
+                    "брак", (crossbar.x1 + crossbar.x2) / 2,
+                    crossbar.y1 - marriage_caption_size - 4.0,
+                )
+        annotation_boxes = []
+        for caption, x, y in marriage_captions.values():
+            half_width = len(caption) * marriage_caption_size * 0.33 + 3.0
+            half_height = marriage_caption_size * 0.65 + 2.0
+            annotation_boxes.append(Rect(x - half_width, y - half_height, x + half_width, y + half_height))
+
+        marriage_sources = {pair: (person_id, 0.0) for pair, person_id in spouse_row_layout.sources.items()}
+        marriage_sources.update(
+            (pair, numbered_marriages.source(pair)) for pair in numbered_marriages.numbers
+        )
+        for pair, (person_id, offset) in marriage_sources.items():
+            position = person_positions[person_id]
+            x = position.center_x + offset
+            marriage_connectors[pair] = (x, x, position.bottom + OrthogonalConnectorRouter.END_GAP)
+
         router = OrthogonalConnectorRouter(
             person_positions,
             families,
             marriage_connectors,
             reserved_corridors=getattr(self._layout, "reserved_corridors", ()),
-            partnership_segments=partnership_segments,
+            partnership_segments=(*partnership_segments, *dashed_segments),
+            annotation_boxes=tuple(annotation_boxes),
         )
+        error = _SpouseRowRoutingConflict if spouse_row_layout.groups else ValueError
+        if any(box.hit(segment) for box in router.boxes for segment in dashed_segments):
+            raise _SpouseRowRoutingConflict("A remarriage connector overlaps a label")
         if any(box.hit(segment) for box in router.boxes for segment in marriage_segments):
-            raise ValueError("A partnership connector overlaps a person label")
+            raise error("A partnership connector overlaps a label")
         try:
             routes = router.plan()
         except RoutingConflict as exc:
@@ -542,7 +637,7 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
                 genealogy.persons[person_id].name
                 for person_id in exc.family.child_ids
             )
-            raise ValueError(
+            raise error(
                 f"{title}: {parents} -> {children}: {exc}. "
                 "Review manual generation/order; no misleading crossing was rendered."
             ) from exc
@@ -553,11 +648,11 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
         ]
         min_x = min(
             [position.left for position in person_positions.values()]
-            + [min(segment.x1, segment.x2) for segment in line_segments]
+            + [min(segment.x1, segment.x2) for segment in (*line_segments, *dashed_segments)]
         )
         max_x = max(
             [position.right for position in person_positions.values()]
-            + [max(segment.x1, segment.x2) for segment in line_segments]
+            + [max(segment.x1, segment.x2) for segment in (*line_segments, *dashed_segments)]
         )
         page_width = max(
             page_width,
@@ -566,6 +661,11 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
         shift_x = (page_width - (max_x - min_x)) / 2 - min_x
 
         footnote_lines = self._footnote_lines(genealogy, page_width)
+        if numbered_marriages.numbers:
+            footnote_lines = (
+                "Одинаковые номера со знаком «=» обозначают один брак.",
+                *footnote_lines,
+            )
         footnote_center_y: float | None = None
         if footnote_lines:
             footnote_height = max(
@@ -598,6 +698,10 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             )
             for segment in line_segments
         ]
+        dashed_segments = tuple(
+            replace(segment, x1=segment.x1 + shift_x, x2=segment.x2 + shift_x)
+            for segment in dashed_segments
+        )
 
         # A translation changes neither crossings nor box hits; expose the
         # unambiguous pre-translation route diagnostics for regression tests.
@@ -608,7 +712,7 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
             "families": families,
             "width": page_width,
             "height": page_height,
-            "segments": tuple(line_segments),
+            "segments": (*line_segments, *dashed_segments),
             "partnership_segments": tuple(
                 Segment(segment.x1 + shift_x, segment.y1,
                         segment.x2 + shift_x, segment.y2)
@@ -618,6 +722,7 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
                 pair: (left + shift_x, right + shift_x, lower_y)
                 for pair, (left, right, lower_y) in marriage_connectors.items()
             },
+            "remarriage_segments": dashed_segments,
             "router_searches": router.search_count,
             "accepted_alignments": len(self._layout.accepted_alignments),
             "deferred_alignments": len(self._layout.deferred_alignments),
@@ -715,6 +820,20 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
                 anchor(segment.x1, segment.y1),
                 anchor(segment.x2, segment.y2),
             )
+        for segment in dashed_segments:
+            graph.edge(
+                anchor(segment.x1, segment.y1),
+                anchor(segment.x2, segment.y2),
+                style="dashed",
+            )
+
+        for node_id, (caption, x, y) in marriage_captions.items():
+            graph.node(
+                node_id,
+                label=caption,
+                fontsize=f"{marriage_caption_size:g}",
+                pos=f"{x + shift_x:.6f},{graph_y(y):.6f}!",
+            )
 
         graph.node(
             "title",
@@ -729,14 +848,26 @@ class GraphvizGenealogyRenderer(_BaseGraphvizGenealogyRenderer):
 
         for person in genealogy.persons.values():
             position = person_positions[person.id]
+            marks = numbered_marriages.offsets.get(person.id, {})
+            text_height = position.height - (self.LINE_HEIGHT if marks else 0)
             graph.node(
                 self._person_node_id(person.id),
-                label=self._labels.html_label(person),
+                label=self._labels.html_label(spouse_row_layout.label_person(person)),
                 pos=(
                     f"{position.center_x:.6f},"
-                    f"{graph_y(position.top_y + position.height / 2):.6f}!"
+                    f"{graph_y(position.top_y + text_height / 2):.6f}!"
                 ),
             )
+            for number, offset in marks.items():
+                graph.node(
+                    f"marriage_{person.id.hex}_{number}",
+                    label=f"={number}",
+                    fontsize=f"{self.FONT_SIZE * 0.8:g}",
+                    pos=(
+                        f"{position.center_x + offset:.6f},"
+                        f"{graph_y(position.bottom - self.LINE_HEIGHT / 2):.6f}!"
+                    ),
+                )
 
         if footnote_center_y is not None:
             footnote_rows = "".join(
